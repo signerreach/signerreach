@@ -1,0 +1,127 @@
+<!-- Rendered only after the protected release environment approves publication. -->
+# SignerReach v0.1.3
+
+SignerReach v0.1.3 is published from verified main commit
+`{{SOURCE_COMMIT}}`.
+
+## What changed since v0.1.2
+
+Two corrections to the balance, reserve and fee rules that v0.1.2 introduced.
+Both were found by running the TypeScript library
+[`signerreach/reserve`](https://github.com/signerreach/reserve), which was built
+to agree with this checker, against Stellar Testnet. The checker itself was not
+run against the network on these cases; the corrections rest on the stellar-core
+source and on those runs.
+
+- **The fee that is charged is a range.** The network checks your whole fee bid
+  against the available balance, but charges the lower of the bid and its
+  effective fee for each operation, which is at least 100 stroops for each
+  operation. v0.1.2 took the bid to be the amount charged. On Testnet the network
+  charged 100 stroops for each operation at bids of 101 and 1000. The checker
+  now works out each transaction twice, charging the whole bid and charging only
+  100 stroops for each operation, and reports an outcome only if the two agree.
+  If they differ, the transaction is `INCONCLUSIVE` (`SR-STATE-01`) and later
+  transactions are not evaluated. A plan with no `fee`, or a `fee` of exactly 100
+  stroops for each operation, is not affected. When a plan bids more than that,
+  the report says that its balances assume the whole bid is charged.
+- **Behaviour change:** a plan that bids more than 100 stroops for an operation,
+  and works only if the network charges less than the bid, was `UNSAFE` in
+  v0.1.2 and is now `INCONCLUSIVE`. A plan that works even if the whole bid is
+  charged is still `SAFE WITHIN SCOPE`, and one that fails even at the lowest
+  charge is still `UNSAFE`.
+- **The account's own key is refused before any fee.** A transaction that names
+  the account's own key as a signer, to add it, re-weight it or remove it, is
+  refused by the network when it validates the operation, so it never enters a
+  ledger and costs nothing. v0.1.2 said it would fail in a ledger and keep its
+  fee. It is now rejected before the fee is charged, with the same verdict
+  (`UNSAFE`) and the same code (`SR-APPLY-01`), so a later transaction in the
+  plan sees the balance without a fee taken. No verdict changes because of this.
+- Four new fixtures, FX-18 to FX-21, cover the two changes at exact balances. The
+  schema names stay `signerreach.snapshot/1` and `signerreach.plan/1`.
+
+Not observed: a surge-priced ledger, so no charge above 100 stroops for each
+operation has been seen. The order of the own-key check against the fee check and
+against the authorization of a later operation comes from the source only; it
+changes the code reported, not the verdict.
+
+## Included
+
+- `signerreach check` evaluates an account snapshot, ordered transaction plan
+  and declared signer availability, returning deterministic text or JSON with
+  `SAFE WITHIN SCOPE`, `UNSAFE` or `INCONCLUSIVE`.
+- `signerreach fetch` performs constrained, read-only Horizon requests and emits
+  a provenance-bearing snapshot.
+- The release includes bounded JSON parsing, stable diagnostics and reports,
+  offline checking, fixture coverage and the documentation book.
+- The `tools/replay` program remains a development-only Testnet harness and is
+  not part of the shipped CLI or its release dependencies.
+
+## Protocol 29 and 30 scope
+
+This release supports the verified Stellar **Protocol 29 and Protocol 30** rules
+for one classic G-address account, ed25519 signers and the implemented
+`SetOptions` subset, as v0.1.1 and v0.1.2 did, with the reserve and fee rules of
+v0.1.2 as corrected above. Mainnet moved to Protocol 30 on 2026-11-23.
+
+What was observed on a network, and no more:
+
+- The reserve boundary, the fee rules, re-weighting and the order of operations
+  inside a transaction were run on Testnet at Protocol 30, as seven cases at
+  exact balances. The checker and the network agreed in all seven.
+- The TypeScript library was run on Testnet at Protocol 30 on 2026-11-27 and
+  2026-11-28, with the library's own prediction written before each submission.
+  Those runs observed that the signer limit and the 1000 sub-entry limit are each
+  checked before the reserve, that the 1000th sub-entry is allowed, that selling
+  liabilities reduce the available balance stroop for stroop, that sponsoring or
+  being sponsored for one data entry moves the minimum balance by one base
+  reserve, and the two behaviours corrected above.
+- The checker read three public Mainnet accounts at Protocol 29 and again at
+  Protocol 30 and gave the same verdicts both times. Nothing was signed or
+  submitted.
+
+These rules come from the stellar-core source only and have not been recorded on
+a network: which of the signer limit and the sub-entry limit is checked first,
+sponsorship of more than one entry or of entries other than data entries, any
+charge above 100 stroops for each operation, and any base reserve other than
+5,000,000 stroops.
+
+Contract and muxed accounts, fee-bump transactions, unsupported signer types,
+other operation types, additional source accounts and account flags remain
+outside the safe-verdict boundary and are reported or documented as
+`INCONCLUSIVE` where applicable. A plan that adds a signer to a snapshot with no
+reserve data is `INCONCLUSIVE`.
+
+## Security boundaries and limitations
+
+The shipped CLI never accepts, stores or uses private signing keys, never signs
+transactions and never submits them. `check` is offline. `fetch` uses
+constrained read-only Horizon requests. The replay harness creates temporary
+Testnet keys only for explicitly run development experiments and is not a
+production transaction path. The evidence records below come from that harness
+and from the library's Testnet tool.
+
+This project has not received an independent security audit. A snapshot can be
+out of date by the time a transaction is submitted, and the signers an account
+holds are declared by the user, not checked. Results aid human review and do not
+guarantee key custody, current state or successful future submission. Crates.io
+publication remains disabled (`publish = false`).
+
+## Reproducible evidence
+
+- [2026-10-13 Testnet observations](https://github.com/signerreach/signerreach/blob/main/docs/evidence/testnet-2026-10-13/README.md) (Protocol 29)
+- [2026-10-19 seven-fixture replay](https://github.com/signerreach/signerreach/blob/main/docs/evidence/replay-2026-10-19/README.md) (Protocol 29)
+- [2026-11-01 FX-01 follow-up replay](https://github.com/signerreach/signerreach/blob/main/docs/evidence/replay-2026-11-01-fx-01-followup/README.md) (Protocol 29)
+- [2026-11-04 Protocol 30 replay](https://github.com/signerreach/signerreach/blob/main/docs/evidence/replay-2026-11-04-protocol-30/README.md) (Protocol 30)
+- [2026-11-20 Testnet reserve failure](https://github.com/signerreach/signerreach/blob/main/docs/evidence/testnet-2026-11-20-reserve-gap/README.md) (Protocol 30)
+- [2026-11-23 reserve, fee and order boundaries](https://github.com/signerreach/signerreach/blob/main/docs/evidence/testnet-2026-11-23-reserve-boundaries/README.md) (Protocol 30)
+- [2026-11-20 Mainnet state-only checks](https://github.com/signerreach/signerreach/blob/main/docs/evidence/mainnet-2026-11-20-protocol-29/README.md) (Protocol 29) and [2026-11-23](https://github.com/signerreach/signerreach/blob/main/docs/evidence/mainnet-2026-11-23-protocol-30/README.md) (Protocol 30)
+- Runs of the TypeScript library on Testnet at Protocol 30: [2026-11-27 run 1](https://github.com/signerreach/reserve/blob/main/docs/evidence/testnet-2026-11-27/README.md), [run 2](https://github.com/signerreach/reserve/blob/main/docs/evidence/testnet-2026-11-27-run-2/README.md), [2026-11-28 tier 3](https://github.com/signerreach/reserve/blob/main/docs/evidence/testnet-2026-11-28-tier3/README.md) and its [re-run](https://github.com/signerreach/reserve/blob/main/docs/evidence/testnet-2026-11-28-tier3-rerun/README.md)
+
+The FX-01 follow-up repeated the master-only rejection after raising HIGH to 2,
+at Protocol 29 and again at Protocol 30. The records do not verify every
+historical follow-up case, current account state or behavior beyond the recorded
+evidence.
+
+## Verified native artifacts
+
+{{ARTIFACT_TABLE}}
