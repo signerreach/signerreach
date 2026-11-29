@@ -1,0 +1,14 @@
+{
+  "id": "FX-18",
+  "summary": "tx1 names the account's own key as a signer: the network refuses it at submission and charges no fee, so tx2 can still pay its own.",
+  "source": "synthetic",
+  "verdict": "UNSAFE",
+  "exit_code": 1,
+  "codes": [
+    "SR-APPLY-01"
+  ],
+  "transactions": [
+    "rejected",
+    "accepted"
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "id": "FX-21",
+  "summary": "Adding a signer with a bid of 1000 at 20,001,000: affordable even if the whole bid is charged, to the stroop, so it is safe.",
+  "source": "synthetic",
+  "verdict": "SAFE WITHIN SCOPE",
+  "exit_code": 0,
+  "codes": [],
+  "transactions": [
+    "accepted"
+  ]
+}

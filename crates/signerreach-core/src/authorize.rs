@@ -61,6 +61,17 @@ pub enum Failure {
         /// What was available, in stroops. May be negative.
         available: i128,
     },
+    /// An operation names the account's own key as a signer (`SR-APPLY-01`).
+    /// The network checks this when it validates the operation, before the
+    /// transaction is applied, so it is refused at submission (`op_bad_signer`)
+    /// and no fee is charged (R15). Raised by the evaluation, not by
+    /// [`authorize`].
+    SignerIsAccount {
+        /// The position of the operation in the transaction.
+        operation: usize,
+        /// The key.
+        key: SignerKey,
+    },
 }
 
 impl Failure {
@@ -72,6 +83,47 @@ impl Failure {
                 Code::Auth01
             }
             Failure::FeeUnaffordable { .. } => Code::Reserve01,
+            Failure::SignerIsAccount { .. } => Code::Apply01,
+        }
+    }
+}
+
+/// What would happen to a transaction at one assumed fee charge (R13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeeOutcome {
+    /// It is accepted.
+    Accepted,
+    /// The fee bid cannot be paid, so the network rejects it.
+    FeeUnaffordable,
+    /// It names the account's own key as a signer, so the network rejects it.
+    OwnKey {
+        /// The position of the operation in the transaction.
+        operation: usize,
+    },
+    /// It fails when applied and keeps its fee.
+    FailsWhenApplied {
+        /// The network's result code.
+        code: &'static str,
+        /// The position of the operation in the transaction.
+        operation: usize,
+    },
+}
+
+impl std::fmt::Display for FeeOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FeeOutcome::Accepted => f.write_str("accepted"),
+            FeeOutcome::FeeUnaffordable => {
+                f.write_str("rejected, because the bid cannot be paid (tx_insufficient_balance)")
+            }
+            FeeOutcome::OwnKey { operation } => write!(
+                f,
+                "rejected, because operation {operation} names the account's own key"
+            ),
+            FeeOutcome::FailsWhenApplied { code, operation } => write!(
+                f,
+                "failing at operation {operation} and keeping its fee ({code})"
+            ),
         }
     }
 }
@@ -97,6 +149,19 @@ pub enum Doubt {
         /// The operation that changes flags.
         operation: usize,
     },
+    /// The plan bids more than 100 stroops for each operation, and the outcome
+    /// of this transaction differs between the lowest and the highest charge
+    /// (`SR-STATE-01`, R13). The network checks the whole bid but charges the
+    /// lower of the bid and its effective fee for each operation, so what each
+    /// transaction costs is somewhere from 100 stroops for each operation up to
+    /// its bid. The difference can come from this transaction's bid or from an
+    /// earlier one that left more or less balance.
+    FeeCharge {
+        /// What happens if every transaction is charged the lowest amount.
+        at_least: FeeOutcome,
+        /// What happens if every transaction is charged its whole bid.
+        at_bid: FeeOutcome,
+    },
 }
 
 impl Doubt {
@@ -105,7 +170,7 @@ impl Doubt {
         match self {
             Doubt::UnnecessarySignatures { .. } => Code::Tx02,
             Doubt::ForeignSource { .. } => Code::Tx04,
-            Doubt::UnmodelledAccountFlags { .. } => Code::State01,
+            Doubt::UnmodelledAccountFlags { .. } | Doubt::FeeCharge { .. } => Code::State01,
         }
     }
 }

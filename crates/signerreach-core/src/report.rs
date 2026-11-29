@@ -14,7 +14,9 @@ pub use rejected::{RejectedDocument, rejected_json, rejected_text};
 use crate::account::{AccountState, SignerKey};
 use crate::authorize::{CheckResult, Trace};
 use crate::diagnostic::Effect;
-use crate::evaluate::{Evaluation, Finding, Reach, ScenarioResult, Step, StepResult, Verdict};
+use crate::evaluate::{
+    Evaluation, Finding, Reach, ScenarioResult, Step, StepResult, Verdict, least_charge,
+};
 use crate::input::availability::{Availability, Intent};
 use crate::input::plan::{Plan, SetOptions};
 use crate::input::snapshot::Snapshot;
@@ -123,6 +125,20 @@ pub fn text_report(
                 "  fee                      {ASSUMED_FEE_PER_OPERATION} stroops for each operation, for a \
                  transaction that gives none"
             ),
+        );
+    }
+
+    if snapshot.reserve().is_some()
+        && plan
+            .transactions()
+            .iter()
+            .any(|t| t.fee().is_some_and(|bid| least_charge(t, bid) < bid))
+    {
+        put(
+            &mut out,
+            "  fee charged              balances are shown with the whole of each bid charged. The \
+             network checks the whole bid but may charge less, down to 100 stroops for each \
+             operation, so a transaction is decided only if it comes out the same at both",
         );
     }
 
@@ -595,6 +611,7 @@ mod tests {
     use crate::evaluate::evaluate;
     use crate::testing::{
         availability, availability_with, k, plan, signer_op, snapshot, snapshot_funded, tx,
+        tx_with_fee,
     };
 
     fn report(snapshot: &Snapshot, plan: &Plan, availability: &Availability) -> String {
@@ -878,6 +895,29 @@ mod tests {
             &text,
             "sub-entries     2 (sponsoring 0, sponsored 0)"
         ));
+    }
+
+    #[test]
+    fn a_bid_above_the_minimum_says_the_balances_assume_the_whole_bid() {
+        let with_bid = |bid: u32| {
+            report(
+                &snapshot_funded(1, &[(2, 1)], (1, 2, 2), (20_001_000, 0, 1)),
+                &plan(vec![tx_with_fee(
+                    "tx1",
+                    &[1, 2],
+                    bid,
+                    vec![signer_op(4, 1)],
+                )]),
+                &availability(&[(1, "available"), (2, "available"), (4, "available")]),
+            )
+        };
+        assert!(contains(
+            &with_bid(1000),
+            "fee charged              balances are shown with the whole of each bid charged"
+        ));
+        // A bid at the minimum, or no bid at all, leaves nothing to explain.
+        assert!(!contains(&with_bid(100), "fee charged"));
+        assert!(!contains(&funded_report(20_000_100), "fee charged"));
     }
 
     #[test]
