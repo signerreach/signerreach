@@ -1,0 +1,14 @@
+{
+  "id": "FX-19",
+  "summary": "tx1 bids 200 for one operation. The network may charge 100 or 200, and tx2 can pay its fee after 100 but not after 200, so tx2 is undecided.",
+  "source": "synthetic",
+  "verdict": "INCONCLUSIVE",
+  "exit_code": 2,
+  "codes": [
+    "SR-STATE-01"
+  ],
+  "transactions": [
+    "accepted",
+    "undecided"
+  ]
+}

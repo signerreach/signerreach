@@ -1,0 +1,13 @@
+{
+  "id": "FX-20",
+  "summary": "Adding a signer with a bid of 1000 at 20,000,500: affordable if the network charges 100, not if it charges 1000, so it is undecided.",
+  "source": "synthetic",
+  "verdict": "INCONCLUSIVE",
+  "exit_code": 2,
+  "codes": [
+    "SR-STATE-01"
+  ],
+  "transactions": [
+    "undecided"
+  ]
+}
