@@ -10,13 +10,13 @@
 //! informational never changes it.
 
 use crate::account::{AccountState, SignerKey, ThresholdClass};
-use crate::apply::{ApplyFailure, apply};
-use crate::authorize::{Authorization, Doubt, Failure, Trace, authorize, trace};
+use crate::apply::{Applied, ApplyFailure, apply};
+use crate::authorize::{Authorization, Doubt, Failure, FeeOutcome, Trace, authorize, trace};
 use crate::diagnostic::{Code, Effect};
 use crate::input::availability::{Availability, Intent, Status};
-use crate::input::plan::Plan;
+use crate::input::plan::{Plan, PlannedTransaction};
 use crate::input::snapshot::Snapshot;
-use crate::reserve::Reserve;
+use crate::reserve::{ASSUMED_FEE_PER_OPERATION, Reserve};
 
 /// The answer.
 ///
@@ -172,10 +172,115 @@ pub struct Evaluation {
     pub verdict: Verdict,
 }
 
+/// What one authorized transaction does at one assumed fee charge.
+enum Attempt {
+    /// The bid is more than the available balance: rejected, nothing charged.
+    Unaffordable { available: i128 },
+    /// An operation names the account's own key: rejected, nothing charged.
+    OwnKey { operation: usize, key: SignerKey },
+    /// An operation fails: the fee is kept and the account is otherwise unchanged.
+    Failed {
+        failure: ApplyFailure,
+        after_fee: Option<Reserve>,
+    },
+    /// Every operation applies.
+    Applied(Applied),
+}
+
+impl Attempt {
+    /// The outcome, for comparing two attempts. The figures are left out, because
+    /// they differ by design.
+    fn outcome(&self) -> FeeOutcome {
+        match self {
+            Attempt::Unaffordable { .. } => FeeOutcome::FeeUnaffordable,
+            Attempt::OwnKey { operation, .. } => FeeOutcome::OwnKey {
+                operation: *operation,
+            },
+            Attempt::Failed { failure, .. } => {
+                let (code, operation) = match failure {
+                    ApplyFailure::TooManySigners { operation, .. } => {
+                        ("op_too_many_signers", *operation)
+                    }
+                    ApplyFailure::TooManySubEntries { operation, .. } => {
+                        ("opTOO_MANY_SUBENTRIES", *operation)
+                    }
+                    ApplyFailure::LowReserve { operation, .. } => ("op_low_reserve", *operation),
+                    ApplyFailure::Model(_) => ("not modelled", 0),
+                };
+                FeeOutcome::FailsWhenApplied { code, operation }
+            }
+            Attempt::Applied(_) => FeeOutcome::Accepted,
+        }
+    }
+
+    /// The balance figures after this attempt, given those before it.
+    fn reserve_after(&self, before: Option<Reserve>) -> Option<Reserve> {
+        match self {
+            Attempt::Unaffordable { .. } | Attempt::OwnKey { .. } => before,
+            Attempt::Failed { after_fee, .. } => *after_fee,
+            Attempt::Applied(applied) => applied.reserve,
+        }
+    }
+}
+
+/// Tries one authorized transaction against a state, in the order the network
+/// checks it: whether the whole `bid` can be paid (R13), whether an operation
+/// names the account's own key (R15), then the fee is charged (`charged`, which
+/// is the bid or less) and the operations are applied (R11, R14).
+fn attempt(
+    state: &AccountState,
+    reserve: Option<Reserve>,
+    transaction: &PlannedTransaction,
+    bid: u32,
+    charged: u32,
+) -> Attempt {
+    if let Some(available) = reserve
+        .map(|figures| figures.available())
+        .filter(|&available| available < i128::from(bid))
+    {
+        return Attempt::Unaffordable { available };
+    }
+    if let Some((operation, key)) = own_key(state, transaction) {
+        return Attempt::OwnKey { operation, key };
+    }
+    let after_fee = reserve.map(|figures| figures.after_fee(charged));
+    match apply(state, after_fee, transaction) {
+        Ok(applied) => Attempt::Applied(applied),
+        Err(failure) => Attempt::Failed { failure, after_fee },
+    }
+}
+
+/// The lowest fee the network can charge for a transaction that bids `bid`: 100
+/// stroops for each operation, or the bid if that is less (R13).
+pub(crate) fn least_charge(transaction: &PlannedTransaction, bid: u32) -> u32 {
+    let operations = u32::try_from(transaction.operations().len()).unwrap_or(u32::MAX);
+    bid.min(ASSUMED_FEE_PER_OPERATION.saturating_mul(operations.max(1)))
+}
+
+/// The first operation that names the account's own key as a signer, to add,
+/// change or remove it.
+fn own_key(state: &AccountState, transaction: &PlannedTransaction) -> Option<(usize, SignerKey)> {
+    transaction
+        .operations()
+        .iter()
+        .enumerate()
+        .find_map(|(operation, set_options)| {
+            set_options
+                .signer()
+                .map(|change| change.key())
+                .filter(|&key| key == state.account())
+                .map(|key| (operation, key))
+        })
+}
+
 /// Evaluates a plan.
 pub fn evaluate(snapshot: &Snapshot, plan: &Plan, availability: &Availability) -> Evaluation {
     let mut state = snapshot.state().clone();
+    // The balance figures if each transaction is charged the whole of its bid,
+    // and if it is charged only the lowest the network can charge (R13). They are
+    // the same until a transaction bids more than 100 stroops for each operation.
     let mut reserve = snapshot.reserve();
+    let mut reserve_at_least = reserve;
     let mut steps = Vec::new();
     let mut plan_findings = Vec::new();
     let mut stopped = false;
@@ -199,30 +304,59 @@ pub fn evaluate(snapshot: &Snapshot, plan: &Plan, availability: &Availability) -
         let step_trace = trace(&state, transaction);
         let result = match authorize(&state, transaction) {
             Authorization::Accepted => {
-                // The fee is charged before the first operation (R13), and kept
-                // if an operation then fails (R12).
-                let (amount, assumed) = transaction.fee_or_assumed();
-                let after_fee = reserve.map(|figures| figures.after_fee(amount));
-                let unaffordable = reserve
-                    .map(|figures| figures.available())
-                    .filter(|&available| available < i128::from(amount));
-                if reserve.is_some() {
-                    fee_used = Some(FeeUsed { amount, assumed });
+                // The network checks the whole bid against the available balance
+                // (R13), refuses the account's own key while validating (R15),
+                // then charges the fee before the first operation and keeps it if
+                // an operation fails (R12). What it charges is the lower of the
+                // bid and its effective fee for each operation, which is not known
+                // in advance (R13). So the transaction is tried twice, with the
+                // whole bid charged and with the lowest charge, each against the
+                // balance that charge would have left. Only an outcome that is the
+                // same at both is reported; otherwise it is undecided.
+                let (bid, assumed) = transaction.fee_or_assumed();
+                let least = least_charge(transaction, bid);
+                let at_bid = attempt(&state, reserve, transaction, bid, bid);
+                let at_least = attempt(&state, reserve_at_least, transaction, bid, least);
+                if reserve.is_some() && !matches!(at_bid, Attempt::OwnKey { .. }) {
+                    fee_used = Some(FeeUsed {
+                        amount: bid,
+                        assumed,
+                    });
                 }
-                if let Some(available) = unaffordable {
-                    let failure = Failure::FeeUnaffordable {
-                        fee: amount,
-                        available,
-                    };
-                    plan_findings.push(finding(
-                        failure.code(),
-                        None,
-                        failure_message(&id, &failure),
-                    ));
-                    StepResult::Rejected(vec![failure])
-                } else {
-                    match apply(&state, after_fee, transaction) {
-                        Ok(applied) => {
+                if at_bid.outcome() == at_least.outcome() {
+                    let next_reserve = at_bid.reserve_after(reserve);
+                    let next_at_least = at_least.reserve_after(reserve_at_least);
+                    let result = match at_bid {
+                        Attempt::Unaffordable { available } => {
+                            let failure = Failure::FeeUnaffordable {
+                                fee: bid,
+                                available,
+                            };
+                            plan_findings.push(finding(
+                                failure.code(),
+                                None,
+                                failure_message(&id, &failure),
+                            ));
+                            StepResult::Rejected(vec![failure])
+                        }
+                        Attempt::OwnKey { operation, key } => {
+                            let failure = Failure::SignerIsAccount { operation, key };
+                            plan_findings.push(finding(
+                                failure.code(),
+                                None,
+                                failure_message(&id, &failure),
+                            ));
+                            StepResult::Rejected(vec![failure])
+                        }
+                        Attempt::Failed { failure, .. } => {
+                            plan_findings.push(finding(
+                                failure.code(),
+                                None,
+                                apply_message(&id, &failure),
+                            ));
+                            StepResult::FailedToApply(failure)
+                        }
+                        Attempt::Applied(applied) => {
                             for operation in &applied.unchecked_additions {
                                 plan_findings.push(finding(
                                     Code::State01,
@@ -235,19 +369,20 @@ pub fn evaluate(snapshot: &Snapshot, plan: &Plan, availability: &Availability) -
                                 ));
                             }
                             state = applied.state;
-                            reserve = applied.reserve;
                             StepResult::Accepted
                         }
-                        Err(failure) => {
-                            reserve = after_fee;
-                            plan_findings.push(finding(
-                                failure.code(),
-                                None,
-                                apply_message(&id, &failure),
-                            ));
-                            StepResult::FailedToApply(failure)
-                        }
-                    }
+                    };
+                    reserve = next_reserve;
+                    reserve_at_least = next_at_least;
+                    result
+                } else {
+                    let doubt = Doubt::FeeCharge {
+                        at_least: at_least.outcome(),
+                        at_bid: at_bid.outcome(),
+                    };
+                    plan_findings.push(finding(doubt.code(), None, doubt_message(&id, &doubt)));
+                    stopped = true;
+                    StepResult::Undecided(vec![doubt])
                 }
             }
             Authorization::Rejected(failures) => {
@@ -543,6 +678,10 @@ fn failure_message(id: &str, failure: &Failure) -> String {
              less the minimum balance and selling liabilities), so the network rejects it before \
              applying it"
         ),
+        Failure::SignerIsAccount { operation, .. } => format!(
+            "transaction {id}, operation {operation}: names the account's own key as a signer, so \
+             the network refuses it at submission and charges no fee"
+        ),
     }
 }
 
@@ -566,14 +705,20 @@ fn doubt_message(id: &str, doubt: &Doubt) -> String {
             "transaction {id}, operation {operation}: changes account flags, but the snapshot \
              does not record their current state"
         ),
+        Doubt::FeeCharge { at_least, at_bid } => format!(
+            "transaction {id}: whether it succeeds depends on the fee the network charges. The \
+             network checks the whole of each bid but charges the lower of the bid and its \
+             effective fee for each operation, so a plan that bids more than 100 stroops for each \
+             operation can cost anywhere from 100 for each operation (what Testnet charged when \
+             the ledger was not surge-priced) to the whole bids. If only 100 for each operation \
+             is charged this transaction would be {at_least}; if the whole bids are charged it \
+             would be {at_bid}"
+        ),
     }
 }
 
 fn apply_message(id: &str, failure: &ApplyFailure) -> String {
     match failure {
-        ApplyFailure::SignerIsAccount { operation, .. } => format!(
-            "transaction {id}, operation {operation}: names the account's own key as a signer"
-        ),
         ApplyFailure::TooManySigners { operation, max, .. } => format!(
             "transaction {id}, operation {operation}: would take the account above {max} \
              additional signers"
@@ -983,7 +1128,7 @@ mod tests {
         assert_eq!(run(), run());
     }
 
-    // ---- balance, reserve and fee (R10 to R14, FX-10 to FX-17) ----
+    // ---- balance, reserve and fee (R10 to R15, FX-10 to FX-17) ----
 
     /// Account 1 with signer 2 (weight 1), thresholds 1/2/2, one sub-entry,
     /// and the given balance and selling liabilities.
@@ -1242,5 +1387,229 @@ mod tests {
             })
         );
         assert_eq!(result.final_reserve.unwrap().balance(), 30_000_000 - 300);
+    }
+
+    // ---- the account's own key (R15, FX-18) ----
+
+    fn names_own_key(result: &StepResult, at: usize) -> bool {
+        matches!(
+            result,
+            StepResult::Rejected(failures)
+                if matches!(failures[..], [Failure::SignerIsAccount { operation, .. }] if operation == at)
+        )
+    }
+
+    // The network refuses it while validating the operation, before anything is
+    // charged or applied. Adding it and removing it are the same.
+    #[test]
+    fn the_accounts_own_key_is_refused_at_submission_and_costs_nothing() {
+        for weight in [0, 1] {
+            let result = evaluate(
+                // Exactly enough for one fee: tx2 can only pay if tx1 charged none.
+                &funded(15_000_100, 0),
+                &plan(vec![
+                    tx("tx1", &[1, 2], vec![signer_op(1, weight)]),
+                    tx("tx2", &[1, 2], vec![signer_op(2, 2)]),
+                ]),
+                &everyone(),
+            );
+            assert_eq!(result.verdict, Verdict::Unsafe);
+            assert!(names_own_key(&result.steps[0].result, 0));
+            assert!(result.steps[0].fee.is_none());
+            assert_eq!(result.steps[1].result, StepResult::Accepted);
+            assert_eq!(all_codes(&result), [Code::Apply01]);
+            assert_eq!(result.final_reserve.unwrap().balance(), 15_000_000);
+        }
+    }
+
+    #[test]
+    fn the_own_key_in_a_later_operation_refuses_the_whole_transaction() {
+        let result = evaluate(
+            &funded(30_000_000, 0),
+            &plan(vec![tx(
+                "tx1",
+                &[1, 2],
+                vec![signer_op(4, 1), signer_op(1, 1)],
+            )]),
+            &everyone(),
+        );
+        assert_eq!(result.verdict, Verdict::Unsafe);
+        assert!(names_own_key(&result.steps[0].result, 1));
+        // The first operation was not applied either, and nothing was charged.
+        assert_eq!(result.final_state.additional_signer_count(), 1);
+        assert_eq!(result.final_reserve.unwrap().balance(), 30_000_000);
+    }
+
+    #[test]
+    fn the_fee_is_checked_before_the_own_key() {
+        let result = evaluate(
+            &funded(15_000_099, 0),
+            &plan(vec![tx("tx1", &[1, 2], vec![signer_op(1, 1)])]),
+            &everyone(),
+        );
+        assert!(matches!(
+            result.steps[0].result,
+            StepResult::Rejected(ref failures)
+                if matches!(failures[..], [Failure::FeeUnaffordable { .. }])
+        ));
+    }
+
+    #[test]
+    fn the_own_key_is_refused_without_reserve_data_too() {
+        let result = evaluate(
+            &snapshot(1, &[(2, 1)], (1, 2, 2)),
+            &plan(vec![tx("tx1", &[1, 2], vec![signer_op(1, 1)])]),
+            &everyone(),
+        );
+        assert_eq!(result.verdict, Verdict::Unsafe);
+        assert!(names_own_key(&result.steps[0].result, 0));
+        assert!(result.steps[0].fee.is_none());
+    }
+
+    // ---- the fee charged (R13, FX-19) ----
+
+    fn bid_200_then_100(balance: i64) -> Evaluation {
+        evaluate(
+            &funded(balance, 0),
+            &plan(vec![
+                tx_with_fee("tx1", &[1, 2], 200, vec![signer_op(2, 2)]),
+                // B now has weight 2 and meets HIGH alone, so only B signs.
+                tx("tx2", &[2], vec![signer_op(2, 3)]),
+            ]),
+            &everyone(),
+        )
+    }
+
+    // The network checks the bid but charges between 100 for each operation and
+    // the bid. With 250 available, tx2 can be paid if tx1 cost 100 and not if it
+    // cost 200, so the plan is undecided, and never SAFE.
+    #[test]
+    fn a_plan_that_works_only_if_the_network_charges_less_than_the_bid_is_undecided() {
+        let result = bid_200_then_100(15_000_250);
+        assert_eq!(result.verdict, Verdict::Inconclusive);
+        assert_eq!(result.steps[0].result, StepResult::Accepted);
+        assert_eq!(
+            result.steps[1].result,
+            StepResult::Undecided(vec![Doubt::FeeCharge {
+                at_least: FeeOutcome::Accepted,
+                at_bid: FeeOutcome::FeeUnaffordable,
+            }])
+        );
+        assert_eq!(all_codes(&result), [Code::State01]);
+        // The figures shown are those with the whole bid charged.
+        assert_eq!(result.final_reserve.unwrap().balance(), 15_000_050);
+    }
+
+    #[test]
+    fn a_plan_that_works_even_if_the_whole_bid_is_charged_is_safe() {
+        let result = bid_200_then_100(15_000_300);
+        assert_eq!(result.verdict, Verdict::SafeWithinScope);
+        assert_eq!(result.steps[1].result, StepResult::Accepted);
+        assert_eq!(result.final_reserve.unwrap().balance(), 15_000_000);
+    }
+
+    #[test]
+    fn a_plan_that_fails_even_when_only_the_least_is_charged_is_unsafe() {
+        // 150 available: the bid of 200 cannot be paid at all.
+        let result = bid_200_then_100(15_000_150);
+        assert_eq!(result.verdict, Verdict::Unsafe);
+        assert_eq!(
+            result.steps[0].result,
+            StepResult::Rejected(vec![Failure::FeeUnaffordable {
+                fee: 200,
+                available: 150
+            }])
+        );
+        // Bid 150 is payable; the next fee of 100 cannot be paid at 0 or at 50.
+        let result = evaluate(
+            &funded(15_000_150, 0),
+            &plan(vec![
+                tx_with_fee("tx1", &[1, 2], 150, vec![signer_op(2, 2)]),
+                tx("tx2", &[2], vec![signer_op(2, 3)]),
+            ]),
+            &everyone(),
+        );
+        assert_eq!(result.verdict, Verdict::Unsafe);
+        assert!(matches!(
+            result.steps[1].result,
+            StepResult::Rejected(ref failures)
+                if matches!(failures[..], [Failure::FeeUnaffordable { .. }])
+        ));
+    }
+
+    // A bid above the minimum moves the reserve boundary for a new signer, because
+    // the operations see the balance after the fee.
+    #[test]
+    fn a_bid_that_decides_whether_a_signer_can_be_afforded_is_undecided() {
+        let one_signer = |balance: i64| {
+            evaluate(
+                &funded(balance, 0),
+                &plan(vec![tx_with_fee(
+                    "tx1",
+                    &[1, 2],
+                    1000,
+                    vec![signer_op(4, 1)],
+                )]),
+                &everyone(),
+            )
+        };
+        // Enough after a charge of 100, not after a charge of 1000.
+        let between = one_signer(20_000_500);
+        assert_eq!(between.verdict, Verdict::Inconclusive);
+        assert_eq!(
+            between.steps[0].result,
+            StepResult::Undecided(vec![Doubt::FeeCharge {
+                at_least: FeeOutcome::Accepted,
+                at_bid: FeeOutcome::FailsWhenApplied {
+                    code: "op_low_reserve",
+                    operation: 0
+                },
+            }])
+        );
+        assert_eq!(
+            between.steps[0].fee,
+            Some(FeeUsed {
+                amount: 1000,
+                assumed: false
+            })
+        );
+        // The boundaries, to the stroop: 20,000,100 passes at 100; 20,001,000 at 1000.
+        assert_eq!(one_signer(20_000_099).verdict, Verdict::Unsafe);
+        assert_eq!(one_signer(20_000_100).verdict, Verdict::Inconclusive);
+        assert_eq!(one_signer(20_000_999).verdict, Verdict::Inconclusive);
+        assert_eq!(one_signer(20_001_000).verdict, Verdict::SafeWithinScope);
+    }
+
+    #[test]
+    fn a_bid_at_the_minimum_changes_nothing() {
+        // Both fees are 100 for the one operation: the two worlds are the same.
+        let explicit = evaluate(
+            &funded(20_000_100, 0),
+            &plan(vec![tx_with_fee(
+                "tx1",
+                &[1, 2],
+                100,
+                vec![signer_op(4, 1)],
+            )]),
+            &everyone(),
+        );
+        let assumed = evaluate(&funded(20_000_100, 0), &add_d(), &everyone());
+        assert_eq!(explicit.verdict, Verdict::SafeWithinScope);
+        assert_eq!(explicit.final_reserve, assumed.final_reserve);
+    }
+
+    #[test]
+    fn a_later_transaction_is_not_evaluated_after_an_undecided_fee() {
+        let result = evaluate(
+            &funded(15_000_250, 0),
+            &plan(vec![
+                tx_with_fee("tx1", &[1, 2], 200, vec![signer_op(2, 2)]),
+                tx("tx2", &[2], vec![signer_op(2, 3)]),
+                tx("tx3", &[2], vec![signer_op(2, 4)]),
+            ]),
+            &everyone(),
+        );
+        assert_eq!(result.steps[2].result, StepResult::NotEvaluated);
+        assert!(result.scenarios.is_empty());
     }
 }

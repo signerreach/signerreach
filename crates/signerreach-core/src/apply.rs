@@ -8,6 +8,11 @@
 //!
 //! A transaction is atomic: if any operation cannot be applied, none is.
 //!
+//! The transaction must already have passed validation. In particular, a signer
+//! that is the account's own key is refused by the network before anything is
+//! applied (R15), so [`evaluate`](crate::evaluate::evaluate) rejects it first and
+//! never calls this with one.
+//!
 //! When the snapshot carries balance figures ([`Reserve`]), adding a signer is
 //! also checked against them (R11), in the order the network checks: the
 //! signer limit, then the sub-entry limit, then the reserve. The caller charges
@@ -27,14 +32,6 @@ use crate::reserve::{Refusal, Reserve, SUB_ENTRY_LIMIT};
 /// Why an authorized transaction fails when it is applied (`SR-APPLY-01`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyFailure {
-    /// An operation names the account's own key as a signer. The master key is
-    /// set with the master weight, never as a signer.
-    SignerIsAccount {
-        /// The position of the operation in the transaction.
-        operation: usize,
-        /// The key.
-        key: SignerKey,
-    },
     /// An operation would take the account above the signer limit.
     TooManySigners {
         /// The position of the operation in the transaction.
@@ -129,8 +126,11 @@ pub fn apply(
 
         if let Some(change) = set_options.signer() {
             let key = change.key();
+            // The network refuses the account's own key while it validates the
+            // operation, before anything is applied or charged (R15), so the
+            // evaluation never gets here with one. This is only a guard.
             if key == account {
-                return Err(ApplyFailure::SignerIsAccount { operation, key });
+                return Err(ApplyFailure::Model(DomainError::SignerIsAccount(key)));
             }
             if change.weight().is_zero() {
                 // Removing a signer that is not there changes nothing (R10).
@@ -330,19 +330,16 @@ mod tests {
         assert_eq!(before, copy);
     }
 
+    // The evaluation refuses this earlier (R15); this is only the guard.
     #[test]
-    fn the_accounts_own_key_cannot_be_a_signer_even_to_remove_it() {
+    fn the_guard_never_lets_the_accounts_own_key_become_a_signer() {
         let before = state(1, &[], (0, 0, 0));
         for weight in [0, 1] {
             let failure = apply_state(&before, &transaction(vec![signer(1, weight)])).unwrap_err();
             assert_eq!(
                 failure,
-                ApplyFailure::SignerIsAccount {
-                    operation: 0,
-                    key: k(1)
-                }
+                ApplyFailure::Model(DomainError::SignerIsAccount(k(1)))
             );
-            assert_eq!(failure.code(), Code::Apply01);
         }
     }
 
@@ -401,7 +398,7 @@ mod tests {
         assert_eq!(before.master_weight(), w(1));
     }
 
-    // ---- balance, reserve and fee (R10 to R14) ----
+    // ---- balance, reserve and fee (R10 to R15) ----
 
     fn figures(balance: i64, subentries: u32) -> Reserve {
         Reserve::new(balance, 0, subentries, 0, 0, 5_000_000).expect("valid")
