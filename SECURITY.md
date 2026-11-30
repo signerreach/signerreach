@@ -64,10 +64,13 @@ helps users understand the impact.
 
 ## Supported versions
 
-The latest published version is [v0.1.2](https://github.com/signerreach/signerreach/releases/tag/v0.1.2). The earlier
+The latest published version is [v0.1.3](https://github.com/signerreach/signerreach/releases/tag/v0.1.3). The earlier
+[v0.1.2](https://github.com/signerreach/signerreach/releases/tag/v0.1.2),
 [v0.1.1](https://github.com/signerreach/signerreach/releases/tag/v0.1.1) and
 [v0.1.0](https://github.com/signerreach/signerreach/releases/tag/v0.1.0) are superseded by it.
 v0.1.1 and v0.1.0 do not check the balance, the reserve or the fee when a plan adds a signer.
+v0.1.2 treats an explicit fee as the amount charged and a transaction that names the account's
+own key as one that keeps its fee; v0.1.3 corrects both.
 Changes on `main` are development changes and are not published releases.
 
 ## What this policy does not promise
