@@ -56,7 +56,9 @@ reserve despite a safe authorization and reachability result. (Update, 2026-11-2
 this review describes the checker before the balance, reserve and fee rules R10 to
 R14 were added. They narrow this limitation for the fee and for adding a
 signer when the snapshot carries reserve data; see [SPEC.md](SPEC.md). They are
-published in v0.1.2, and this review has not been repeated for them.)
+published in v0.1.2, and two of them were corrected in v0.1.3 (the fee that is
+charged, R13, and the account's own key, R15). This review has not been repeated
+for them.)
 Horizon's
 root/account/root sequence checks network and protocol consistency, but is
 not an atomic ledger snapshot and cannot defeat a stale or dishonest server.
